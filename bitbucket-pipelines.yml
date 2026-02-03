@@ -1,0 +1,151 @@
+image: python:3.13.3
+
+definitions:
+  steps:
+    - step: &build-and-test
+        name: Build and Test
+        caches:
+          - pip
+        script:
+          - python --version
+          - pip install -r requirements.txt
+        artifacts:
+          - dist/**
+
+    - step: &build-and-push-docker
+        name: Build and Push Docker Image
+        services:
+          - docker
+        caches:
+          - docker
+        script:
+          - apt-get update && apt-get install -y awscli
+          - export IMAGE_NAME=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$ECR_REPOSITORY
+          - export IMAGE_TAG=$BITBUCKET_COMMIT
+          - echo "Logging into ECR..."
+          - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+          - echo "Building Docker image..."
+          - docker build -t $IMAGE_NAME:$IMAGE_TAG .
+          - docker tag $IMAGE_NAME:$IMAGE_TAG $IMAGE_NAME:latest
+          - echo "Pushing Docker image..."
+          - docker push $IMAGE_NAME:$IMAGE_TAG
+          - docker push $IMAGE_NAME:latest
+          - echo "Image pushed successfully - $IMAGE_NAME:$IMAGE_TAG"
+
+    - step: &generate-dockerrun
+        name: Generate Dockerrun.aws.json
+        script:
+          - export IMAGE_NAME=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$ECR_REPOSITORY
+          - export IMAGE_TAG=$BITBUCKET_COMMIT
+          - |
+            cat > Dockerrun.aws.json << EOF
+            {
+              "AWSEBDockerrunVersion": "1",
+              "Image": {
+                "Name": "$IMAGE_NAME:$IMAGE_TAG",
+                "Update": "true"
+              },
+              "Ports": [
+                {
+                  "ContainerPort": 80,
+                  "HostPort": 80
+                }
+              ],
+              "Volumes": [],
+              "Logging": "/var/log/app"
+            }
+            EOF
+          - cat Dockerrun.aws.json
+        artifacts:
+          - Dockerrun.aws.json
+
+    - step: &create-eb-version
+        name: Create Elastic Beanstalk Version
+        script:
+          - apt-get update && apt-get install -y zip awscli
+          - export VERSION_LABEL="ver-$BITBUCKET_COMMIT"
+          - export S3_BUCKET_NAME="elasticbeanstalk-$AWS_DEFAULT_REGION-$AWS_ACCOUNT_ID"
+          - zip -r deploy.zip . -x "*.git*" "*.env*" "node_modules/*" "venv/*"
+          - |
+            # Upload to S3
+            aws s3 cp deploy.zip s3://${S3_BUCKET_NAME}/$VERSION_LABEL.zip --region $AWS_DEFAULT_REGION
+          - |
+            # Create application version
+            aws elasticbeanstalk create-application-version \
+              --application-name $EB_APPLICATION_NAME \
+              --version-label $VERSION_LABEL \
+              --source-bundle S3Bucket=${S3_BUCKET_NAME},S3Key=$VERSION_LABEL.zip \
+              --region $AWS_DEFAULT_REGION
+          - echo "VERSION_LABEL=$VERSION_LABEL" >> version_label.txt
+        artifacts:
+          - version_label.txt
+
+    - step: &deploy-to-eb
+        name: Deploy to Elastic Beanstalk
+        script:
+          - apt-get update && apt-get install -y awscli
+          - export VERSION_LABEL=$(cat version_label.txt | grep VERSION_LABEL | cut -d'=' -f2)
+          - echo "Deploying version $VERSION_LABEL"
+          - |
+            # Determine environment name based on branch
+            if [ "$BITBUCKET_BRANCH" = "osama-env" ]; then
+              export ENVIRONMENT_NAME="${EB_ENVIRONMENT_STAGING_NAME}"
+            elif [ "$BITBUCKET_BRANCH" = "testing" ]; then
+              export ENVIRONMENT_NAME="${EB_ENVIRONMENT_TESTING_NAME}"
+            elif [ "$BITBUCKET_BRANCH" = "staging" ]; then
+              export ENVIRONMENT_NAME="${EB_ENVIRONMENT_STAGING_2_NAME}"
+            elif [ "$BITBUCKET_BRANCH" = "main" ]; then
+              export ENVIRONMENT_NAME="${EB_ENVIRONMENT_PROD_NAME}"
+            else
+              export ENVIRONMENT_NAME="$EB_ENVIRONMENT_NAME"
+            fi
+            echo "Deploying to environment: $ENVIRONMENT_NAME"
+          - |
+            # Deploy to Elastic Beanstalk
+            aws elasticbeanstalk update-environment \
+              --environment-name $ENVIRONMENT_NAME \
+              --version-label $VERSION_LABEL \
+              --region $AWS_DEFAULT_REGION
+          - |
+            # Wait for deployment to complete
+            aws elasticbeanstalk wait environment-updated \
+              --environment-name $ENVIRONMENT_NAME \
+              --region $AWS_DEFAULT_REGION
+          - |
+            # Check deployment status
+            aws elasticbeanstalk describe-environments \
+              --environment-names $ENVIRONMENT_NAME \
+              --region $AWS_DEFAULT_REGION \
+              --query 'Environments[0].{Status:Status, Health:Health}'
+
+pipelines:
+  branches:
+    default:
+      - step: *build-and-test
+    testing:
+      - step: *build-and-test
+      - step: *build-and-push-docker
+      - step: *generate-dockerrun
+      - step: *create-eb-version
+      - step: *deploy-to-eb
+
+    osama-env:
+      - step: *build-and-test
+      - step: *build-and-push-docker
+      - step: *generate-dockerrun
+      - step: *create-eb-version
+      - step: *deploy-to-eb
+
+    staging:
+      - step: *build-and-test
+      - step: *build-and-push-docker
+      - step: *generate-dockerrun
+      - step: *create-eb-version
+      - step: *deploy-to-eb
+
+    main:
+      - step: *build-and-test
+      - step: *build-and-push-docker
+      - step: *generate-dockerrun
+      - step: *create-eb-version
+      - step: *deploy-to-eb
